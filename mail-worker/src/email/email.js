@@ -13,6 +13,30 @@ import telegramService from '../service/telegram-service';
 import aiService from '../service/ai-service';
 import appleAutoService from '../service/appleauto-service';
 
+const AI_TIMEOUT_MS = 5000;
+
+// The existing service returns a string (including '' for no result).
+// A timeout or an unexpected rejection used to prevent delivery altogether.
+// Recover these messages locally without starting any new external deliveries.
+async function optionalAnalysis(env, email, options) {
+	let timer;
+	try {
+		const code = await Promise.race([
+			aiService.extractCode({ env }, email, options),
+			new Promise(resolve => {
+				timer = setTimeout(() => resolve(null), AI_TIMEOUT_MS);
+			})
+		]);
+		if (code !== null) return { code, localOnly: false };
+		console.warn('[Cloud-Mail] ai=timeout');
+	} catch {
+		console.warn('[Cloud-Mail] ai=unavailable');
+	} finally {
+		clearTimeout(timer);
+	}
+	return { code: '', localOnly: true };
+}
+
 export async function email(message, env, ctx) {
 
 	try {
@@ -39,15 +63,8 @@ export async function email(message, env, ctx) {
 			return;
 		}
 
-		const reader = message.raw.getReader();
-		let content = '';
-
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			content += new TextDecoder().decode(value);
-		}
-
+		// Decode the stream as a whole. A UTF-8 character may span multiple chunks.
+		const content = await new Response(message.raw).text();
 		const email = await PostalMime.parse(content);
 
 		const blockFlag = checkBlock(blackSubject, blackContent, blackFrom, email);
@@ -91,7 +108,7 @@ export async function email(message, env, ctx) {
 		}
 
 		const toName = email.to.find(item => item.address === message.to)?.name || '';
-		const code = await aiService.extractCode({ env }, email, { aiCode, aiCodeFilter });
+		const { code, localOnly } = await optionalAnalysis(env, email, { aiCode, aiCodeFilter });
 
 		const params = {
 			toEmail: message.to,
@@ -149,6 +166,14 @@ export async function email(message, env, ctx) {
 			account ? emailConst.status.RECEIVE : emailConst.status.NOONE,
 			emailRow.emailId
 		);
+
+		if (!emailRow) throw new Error('Mail storage finalization returned no row');
+		console.info(account ? '[Cloud-Mail] delivery=stored mailbox=inbox' : '[Cloud-Mail] delivery=stored mailbox=unassigned');
+
+		if (localOnly) {
+			console.info('[Cloud-Mail] delivery=local_only');
+			return;
+		}
 
 		if (ruleType === settingConst.ruleType.RULE) {
 
