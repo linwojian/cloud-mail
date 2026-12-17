@@ -4,6 +4,9 @@
 	"private": true,
 	"scripts": {
 		"dev": "wrangler dev --config wrangler-dev.toml",
+		"deploy:mail": "node scripts/storage-release.cjs --publish",
+		"check:mail": "node scripts/storage-release.cjs --check",
+		"test:release": "node --test test/storage-release.test.cjs",
 		"test:delivery": "node --experimental-vm-modules --test test/mail-delivery.cjs",
 		"test": "wrangler deploy --config wrangler-test.toml",
 		"deploy": "wrangler deploy",
