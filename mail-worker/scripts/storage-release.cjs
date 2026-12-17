@@ -79,6 +79,14 @@ function release(invoke, options) {
 			'Active code does not match the reviewed base.');
 	}
 	console.log('Verified the current script and storage bindings.');
+	if (options.verifyDefault) {
+		// Diagnostic build only. Do not log the model, secrets, IDs or Worker metadata.
+		ensure(lastTag === 'cloud-mail-storage-78dbe8b9b9ec', 'Deployment has changed.');
+		const model = source.bindings.find(b => b.name === 'ai_model');
+		ensure(!model || (model.type === 'plain_text' && (!model.text || model.text === '@cf/meta/llama-3.1-8b-instruct')), 'Model selection cannot be confirmed as the legacy default.');
+		console.log('Current deployment selects the retired default.');
+		return;
+	}
 	if (!options.publish) return;
 	ensure(options.ci === '1' && options.branch === 'main' && /^[0-9a-f]{40}$/i.test(options.commit),
 		'Only publish through the configured production branch.');
@@ -112,7 +120,9 @@ if (require.main === module) {
 	const mode = process.argv[2];
 	const { WORKERS_CI: ci, WORKERS_CI_BRANCH: branch, WORKERS_CI_COMMIT_SHA: commit } = process.env;
 	try {
-		if (mode === '--build-check') {
+		if (mode === '--verify-default') {
+			release(run, { publish: false, verifyDefault: true });
+		} else if (mode === '--build-check') {
 			// Do not let an old default deploy command drop dashboard-only storage.
 			if (ci === '1' && branch === 'main') {
 				ensure(process.env.MAIL_STORAGE_CONFIG === 'ready', 'Use pnpm run deploy:mail in the production build settings.');
