@@ -1,6 +1,7 @@
 import app from '../hono/hono';
 import result from '../model/result';
 import settingService from '../service/setting-service';
+import { aiConfiguration } from '../service/ai-health';
 import userContext from "../security/user-context";
 
 app.put('/setting/set', async (c) => {
@@ -10,7 +11,7 @@ app.put('/setting/set', async (c) => {
 
 app.get('/setting/query', async (c) => {
 	const setting = await settingService.get(c);
-	return c.json(result.ok(setting));
+	return c.json(result.ok({ ...setting, aiConfiguration: aiConfiguration(c.env) }));
 });
 
 app.get('/setting/websiteConfig', async (c) => {

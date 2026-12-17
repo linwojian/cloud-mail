@@ -1,25 +1,38 @@
 import emailUtils from '../utils/email-utils';
 import { settingConst } from '../const/entity-const';
+import { recordFailure, retryPaused, selectedModel } from './ai-health';
 
 const aiService = {
 	async extractCode(c, email, options = {}) {
-		if (!this.shouldExtractCode(options.aiCode, options.aiCodeFilter, email)) {
-			return '';
-		}
-
-		const ai = c.env.ai;
-
+		let stage = 'settings';
 		try {
+			if (!this.shouldExtractCode(options.aiCode, options.aiCodeFilter, email)) {
+				console.info(options.aiCode === settingConst.aiCode.OPEN
+					? '[Cloud-Mail] ai=not_selected' : '[Cloud-Mail] ai=disabled');
+				return '';
+			}
+			const ai = c.env.ai;
+			if (typeof ai?.run !== 'function') {
+				console.warn('[Cloud-Mail] ai=unavailable reason=unbound');
+				return '';
+			}
+			if (retryPaused(c.env)) {
+				console.info('[Cloud-Mail] ai=unavailable reason=retired');
+				return '';
+			}
+			stage = 'input';
 			const subject = email.subject || '';
 			const text = emailUtils.formatText(email.text || '');
 			const htmlText = emailUtils.htmlToText(email.html || '');
 			const body = (htmlText || text).slice(0, 6000);
 
 			if (!subject && !body) {
+				console.info('[Cloud-Mail] ai=empty_message');
 				return '';
 			}
 
-			const result = await ai.run(c.env.ai_model || '@cf/meta/llama-3.1-8b-instruct', {
+			stage = 'provider';
+			const result = await ai.run(selectedModel(c.env), {
 				messages: [
 					{
 						role: 'system',
@@ -34,8 +47,10 @@ const aiService = {
 				max_tokens: 32
 			});
 
+			stage = 'response';
 			const content = typeof result === 'string' ? result : result?.response || '';
 			const json = JSON.parse(content);
+			console.info('[Cloud-Mail] ai=responded');
 			if (typeof json.code !== 'string') {
 				return '';
 			}
@@ -46,9 +61,7 @@ const aiService = {
 
 			return json.code;
 		} catch (e) {
-			// Provider errors may include message text. Log only the numeric HTTP status.
-			const status = Number.isInteger(e?.status) ? e.status : 'unknown';
-			console.warn('[Cloud-Mail] ai=failed status=' + status);
+			recordFailure(c.env, e, stage);
 			return '';
 		}
 	},
