@@ -19,12 +19,7 @@ async function setup(options = {}) {
 	const logs = [];
 	const saved = [];
 	const context = vm.createContext({
-		Response, TextDecoder, clearTimeout,
-		setTimeout(fn, ms) {
-			// Make a hung service time out on the next event loop turn.
-			assert.equal(ms, 5000);
-			return setTimeout(fn, 0);
-		},
+		Response, TextDecoder, setTimeout, clearTimeout,
 		console: Object.fromEntries(['info', 'log', 'warn', 'error'].map(level => [
 			level, (...args) => logs.push(args.join(' '))
 		]))
@@ -123,19 +118,24 @@ test('provider error leaves catch-all mail visible without logging private conte
 	assert.doesNotMatch(s.logs.join(), /Private subject|example\.invalid|通知正文/);
 });
 
-for (const [reason, settings] of [['timeout', {}], ['unavailable', { aiCodeFilter: true }]]) {
-	test('AI ' + reason + ' saves exactly once and stays local', { timeout: 2000 }, async () => {
-		const s = await setup({ settings, run: () => new Promise(() => {}) });
+for (const [scenario, run] of [
+	['disabled analysis', undefined],
+	['a handled provider failure', async () => { throw new Error('offline'); }],
+	['a response after five seconds', async () => {
+		await new Promise(resolve => setTimeout(resolve, 5100));
+		return '{}';
+	}]
+]) {
+	test('ordinary mail keeps configured notifications and forwarding with ' + scenario, { timeout: 15000 }, async () => {
+		const s = await setup({ run });
 		Object.assign(s.settings, {
 			tgBotStatus: s.settingConst.tgBotStatus.OPEN, tgChatId: 'mock',
 			forwardStatus: s.settingConst.forwardStatus.OPEN, forwardEmail: 'mock@example.invalid'
 		});
 		await s.deliver();
-		assert.deepEqual(s.calls, ['insert', 'finalize']);
+		assert.deepEqual(s.calls, ['insert', 'finalize', 'ignored by plugin', 'notification', 'forward']);
+		assert.equal(s.saved.length, 1);
 		assert.equal(s.saved[0].text.trimEnd(), body);
-		assert.equal(s.saved[0].code, '');
-		assert.ok(s.logs.some(line => line.includes('ai=' + reason)));
-		assert.match(s.logs.join(), /delivery=local_only/);
 	});
 }
 
