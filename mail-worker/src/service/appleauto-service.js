@@ -159,7 +159,7 @@ function isAppleMail(parsedEmail, message) {
 
 async function shouldSkipDuplicate({ env, parsedEmail, raw }) {
 	if (!env.kv || typeof env.kv.get !== 'function' || typeof env.kv.put !== 'function') {
-		console.log('[AppleAutoPro] KV not available, skip dedupe.');
+		console.warn('[AppleAutoPro] dedupe=unavailable');
 		return false;
 	}
 
@@ -180,10 +180,7 @@ async function shouldSkipDuplicate({ env, parsedEmail, raw }) {
 	const existed = await env.kv.get(key);
 
 	if (existed) {
-		console.log('[AppleAutoPro] duplicate mail skipped within 60s:', JSON.stringify({
-			subject,
-			key
-		}));
+		console.info('[AppleAutoPro] relay=duplicate');
 		return true;
 	}
 
@@ -343,12 +340,12 @@ async function relay({ env, message, parsedEmail, raw }) {
 		const webhookUrl = env.APPLEAUTO_MAIL_UNLOCK_URL;
 
 		if (!webhookUrl) {
-			console.log('[AppleAutoPro] APPLEAUTO_MAIL_UNLOCK_URL is empty, skip.');
+			console.warn('[AppleAutoPro] relay=not_configured');
 			return;
 		}
 
 		if (env.APPLEAUTO_ONLY_APPLE !== '0' && !isAppleMail(parsedEmail, message)) {
-			console.log('[AppleAutoPro] not actionable Apple unlock mail, skip:', parsedEmail?.from?.address, parsedEmail?.subject);
+			console.info('[AppleAutoPro] relay=not_applicable 仅此插件未转发，不影响邮箱收件');
 			return;
 		}
 
@@ -374,12 +371,7 @@ async function relay({ env, message, parsedEmail, raw }) {
 			payload = buildPostalHashPayload({ message, parsedEmail, raw });
 		}
 
-		console.log('[AppleAutoPro] relay start:', JSON.stringify({
-			mode,
-			mail_from: payload.mail_from,
-			rcpt_to: payload.rcpt_to,
-			subject: payload.subject || ''
-		}));
+		console.info('[AppleAutoPro] relay=started');
 
 		let result;
 
@@ -392,7 +384,7 @@ async function relay({ env, message, parsedEmail, raw }) {
 		let businessOk = result.ok && isBusinessSuccess(result.responseText);
 
 		if (!businessOk && shouldRetryAsForm(result.responseText) && mode !== 'postal_hash_form') {
-			console.log('[AppleAutoPro] retry as postal hash form because:', result.responseText.slice(0, 500));
+			console.info('[AppleAutoPro] relay=retry');
 
 			const formPayload = buildPostalHashPayload({ message, parsedEmail, raw });
 			result = await sendForm(webhookUrl, formPayload);
@@ -400,13 +392,13 @@ async function relay({ env, message, parsedEmail, raw }) {
 		}
 
 		if (!result.ok || !businessOk) {
-			console.error('[AppleAutoPro] webhook business failed:', result.status, result.responseText.slice(0, 1000));
+			console.error('[AppleAutoPro] relay=failed', result.status);
 			return;
 		}
 
-		console.log('[AppleAutoPro] webhook success:', result.status, result.responseText.slice(0, 1000));
-	} catch (e) {
-		console.error('[AppleAutoPro] relay error:', e);
+		console.info('[AppleAutoPro] relay=success', result.status);
+	} catch {
+		console.error('[AppleAutoPro] relay=error');
 	}
 }
 

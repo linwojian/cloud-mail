@@ -46,7 +46,9 @@ const aiService = {
 
 			return json.code;
 		} catch (e) {
-			console.error('验证码提取失败: ', e);
+			// Provider errors may include message text. Log only the numeric HTTP status.
+			const status = Number.isInteger(e?.status) ? e.status : 'unknown';
+			console.warn('[Cloud-Mail] ai=failed status=' + status);
 			return '';
 		}
 	},

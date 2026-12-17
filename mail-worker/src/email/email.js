@@ -39,15 +39,8 @@ export async function email(message, env, ctx) {
 			return;
 		}
 
-		const reader = message.raw.getReader();
-		let content = '';
-
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			content += new TextDecoder().decode(value);
-		}
-
+		// Decode the stream as a whole. A UTF-8 character may span multiple chunks.
+		const content = await new Response(message.raw).text();
 		const email = await PostalMime.parse(content);
 
 		const blockFlag = checkBlock(blackSubject, blackContent, blackFrom, email);
@@ -149,6 +142,9 @@ export async function email(message, env, ctx) {
 			account ? emailConst.status.RECEIVE : emailConst.status.NOONE,
 			emailRow.emailId
 		);
+
+		if (!emailRow) throw new Error('Mail storage finalization returned no row');
+		console.info(account ? '[Cloud-Mail] delivery=stored mailbox=inbox' : '[Cloud-Mail] delivery=stored mailbox=unassigned');
 
 		if (ruleType === settingConst.ruleType.RULE) {
 
