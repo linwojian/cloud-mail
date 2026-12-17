@@ -374,6 +374,10 @@
           <div class="settings-card">
             <div class="card-title">Workers AI</div>
             <div class="card-content">
+              <el-alert v-if="aiConfiguration === 'retired' || aiConfiguration === 'unbound'"
+                        type="warning" :closable="false" show-icon
+                        :title="$t(aiConfiguration === 'retired' ? 'aiModelRetired' : 'aiBindingMissing')"
+                        :description="$t('aiMailStillDelivered')"/>
               <div class="setting-item">
                 <div><span>{{ $t('codeRecognition') }}</span></div>
                 <div>
@@ -838,6 +842,7 @@ let getUpdateErrorCount = 1;
 const {t, locale} = useI18n();
 const firstLoading = ref(true)
 const settingReady = ref(false)
+const aiConfiguration = ref('')
 const backgroundImage = ref('')
 const localUpShow = ref(false)
 const accountStore = useAccountStore();
@@ -949,7 +954,8 @@ getUpdate()
 
 function getSettings() {
   settingReady.value = false
-  settingQuery().then(settingData => {
+  settingQuery().then(({aiConfiguration: status, ...settingData}) => {
+    aiConfiguration.value = status || ''
     setting.value = settingData
     settingStore.domainList = settingData.domainList;
     resendTokenForm.domain = setting.value.domainList[0]

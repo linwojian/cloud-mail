@@ -20,6 +20,7 @@ async function setup(options = {}) {
 	const saved = [];
 	const context = vm.createContext({
 		Response, TextDecoder, setTimeout, clearTimeout,
+		Date: options.clock || Date,
 		console: Object.fromEntries(['info', 'log', 'warn', 'error'].map(level => [
 			level, (...args) => logs.push(args.join(' '))
 		]))
@@ -43,7 +44,12 @@ async function setup(options = {}) {
 	}
 	mock('../service/verify-record-service');
 	const { emailConst, settingConst, isDel } = await load('../src/const/entity-const');
-	mock('../utils/email-utils', { formatText: text => text, htmlToText: text => text, getName: () => 'test' });
+	mock('../utils/email-utils', {
+		formatText: text => text, htmlToText: text => text, getName: () => 'test',
+		getDomain: email => email.split('@')[1] || ''
+	});
+	const health = await load('../src/service/ai-health');
+	modules.set('./ai-health', modules.get('../service/ai-health'));
 	await load('../src/service/ai-service');
 	mock('postal-mime', (await import('postal-mime')).default);
 	const settings = {
@@ -91,7 +97,7 @@ async function setup(options = {}) {
 		forward: async () => calls.push('forward')
 	};
 	const deliver = () => email(message, { admin: 'admin@example.invalid', ai: { run: options.run } });
-	return { deliver, settings, saved, logs, calls, emailConst, settingConst, isDel };
+	return { deliver, settings, saved, logs, calls, emailConst, settingConst, isDel, health };
 }
 
 test('a plugin declining mail does not discard the inbox record or split UTF-8', async () => {
@@ -163,4 +169,66 @@ test('an unconfirmed database write never reports success or calls plugins', asy
 	await assert.rejects(s.deliver(), /finalization/);
 	assert.deepEqual(s.calls, ['insert', 'finalize']);
 	assert.doesNotMatch(s.logs.join(), /delivery=stored/);
+});
+
+test('a corrupt optional rule cannot interrupt ordinary mail storage', async () => {
+	let attempts = 0;
+	const s = await setup({ settings: { aiCodeFilter: { invalid: true } }, run: async () => { attempts++; } });
+	await s.deliver();
+	assert.equal(attempts, 0);
+	assert.equal(s.saved[0].text.trimEnd(), body);
+	assert.match(s.logs.join(), /reason=settings.*delivery=stored/);
+});
+
+test('the inbox distinguishes disabled, filtered, and unbound analysis', async () => {
+	let attempts = 0;
+	const disabled = await setup();
+	const unbound = await setup({ settings: { aiCode: disabled.settingConst.aiCode.OPEN } });
+	const filtered = await setup({ settings: { aiCodeFilter: 'unrelated.invalid' }, run: async () => { attempts++; } });
+	for (const [s, state] of [[disabled, 'disabled'], [unbound, 'unavailable reason=unbound'], [filtered, 'not_selected']]) {
+		await s.deliver();
+		assert.ok(s.logs.join().includes('ai=' + state));
+		assert.equal(s.saved[0].isDel, s.isDel.NORMAL);
+		assert.doesNotMatch(s.logs.join(), /example\.invalid|Private subject/);
+	}
+	assert.equal(attempts, 0);
+});
+
+for (const [name, reason, provider] of [
+	['retired', /status=410 reason=retired/, async () => { throw new Error('5028: private detail'); }],
+	['quota', /status=429 reason=quota/, async () => { throw { internalCode: 3036 }; }],
+	['capacity', /status=429 reason=capacity/, async () => { throw new Error('3040: private detail'); }],
+	['timeout', /status=408 reason=timeout/, async () => { throw new Error('3007: private detail'); }],
+	['upstream', /status=503 reason=provider/, async () => { throw { status: 503, message: '5028: private detail' }; }],
+	['unknown', /status=unknown reason=provider/, async () => { throw new Error('9876: private detail'); }],
+	['invalid response', /status=unknown reason=response/, async () => '5028: private detail']
+]) {
+	test('ordinary mail survives ' + name + ' without disclosing private fields', async () => {
+		const s = await setup({ run: provider, unassigned: true });
+		await s.deliver();
+		assert.match(s.logs.join(), reason);
+		assert.doesNotMatch(s.logs.join(), /example\.invalid|private detail|9876|Private subject|通知正文/);
+		assert.equal(s.health.retryPaused({}), name === 'retired');
+		assert.equal(s.saved[0].status, s.emailConst.status.NOONE);
+		assert.equal(s.saved[0].isDel, s.isDel.NORMAL);
+	});
+}
+
+test('a confirmed retirement pauses only that model and expires automatically', async () => {
+	let now = 1000;
+	let attempts = 0;
+	const s = await setup({ clock: { now: () => now }, run: async () => { attempts++; return '{}'; } });
+	const env = { ai: { run: () => {} } };
+	const other = { ...env, ai_model: 'offline-test' };
+	assert.equal(s.health.aiConfiguration({}), 'unbound');
+	assert.equal(s.health.aiConfiguration(env), 'retired');
+	assert.equal(s.health.aiConfiguration(other), 'configured');
+	assert.equal(s.health.retryPaused(env), false);
+	s.health.recordFailure(env, { status: 410 }, 'provider');
+	assert.equal(s.health.retryPaused(other), false);
+	await s.deliver();
+	assert.equal(attempts, 0);
+	assert.match(s.logs.join(), /ai=unavailable reason=retired.*delivery=stored/);
+	now += 300000;
+	assert.equal(s.health.retryPaused(env), false);
 });
