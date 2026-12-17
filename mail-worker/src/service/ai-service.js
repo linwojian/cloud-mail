@@ -1,6 +1,6 @@
 import emailUtils from '../utils/email-utils';
 import { settingConst } from '../const/entity-const';
-import { recordFailure, retryPaused, selectedModel } from './ai-health';
+import { defaultModel, recordFailure, retryPaused, selectedModel } from './ai-health';
 
 const aiService = {
 	async extractCode(c, email, options = {}) {
@@ -32,7 +32,8 @@ const aiService = {
 			}
 
 			stage = 'provider';
-			const result = await ai.run(selectedModel(c.env), {
+			const model = selectedModel(c.env);
+			const result = await ai.run(model, {
 				messages: [
 					{
 						role: 'system',
@@ -44,14 +45,22 @@ const aiService = {
 					}
 				],
 				temperature: 0,
-				max_tokens: 32
+				...(model === defaultModel ? {
+					response_format: { type: 'json_object' },
+					chat_template_kwargs: { enable_thinking: false },
+					max_completion_tokens: 64
+				} : { max_tokens: 32 })
 			});
 
 			stage = 'response';
-			const content = typeof result === 'string' ? result : result?.response || '';
-			const json = JSON.parse(content);
+			// Workers AI's current chat-completions models return choices; older
+			// models return response. Some structured-output models return an object.
+			const choice = result?.choices?.[0]?.message?.content;
+			const content = typeof result === 'string' ? result :
+				(typeof choice === 'string' && choice.trim() ? choice : result?.response ?? '');
+			const json = typeof content === 'string' ? JSON.parse(content) : content;
 			console.info('[Cloud-Mail] ai=responded');
-			if (typeof json.code !== 'string') {
+			if (!json || typeof json.code !== 'string') {
 				return '';
 			}
 

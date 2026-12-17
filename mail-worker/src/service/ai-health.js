@@ -1,11 +1,12 @@
-// Cloudflare retired this model on 2026-05-30. This is the existing fallback,
-// kept here so the settings page and the Worker report the same selection.
+// Migrate the retired original default without changing any other custom model.
 const legacyModel = '@cf/meta/llama-3.1-8b-instruct';
+export const defaultModel = '@cf/qwen/qwen3.8-27b';
 const retryAfter = 5 * 60 * 1000;
 let retired = null;
 
 export function selectedModel(env) {
-	return env.ai_model || legacyModel;
+	const configured = typeof env.ai_model === 'string' ? env.ai_model.trim() : '';
+	return !configured || configured === legacyModel ? defaultModel : configured;
 }
 
 export function retryPaused(env) {
@@ -16,7 +17,7 @@ export function retryPaused(env) {
 // Do not infer that a custom model works just because it is configured.
 export function aiConfiguration(env) {
 	if (typeof env.ai?.run !== 'function') return 'unbound';
-	if (selectedModel(env) === legacyModel || retryPaused(env)) return 'retired';
+	if (retryPaused(env)) return 'retired';
 	return 'configured';
 }
 

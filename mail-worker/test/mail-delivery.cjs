@@ -89,14 +89,16 @@ async function setup(options = {}) {
 		to: recipient,
 		raw: new ReadableStream({
 			start(controller) {
-				for (const byte of new TextEncoder().encode(raw)) controller.enqueue(Uint8Array.of(byte));
+				for (const byte of new TextEncoder().encode(options.raw || raw)) controller.enqueue(Uint8Array.of(byte));
 				controller.close();
 			}
 		}),
 		setReject: reason => calls.push('reject: ' + reason),
 		forward: async () => calls.push('forward')
 	};
-	const deliver = () => email(message, { admin: 'admin@example.invalid', ai: { run: options.run } });
+	const deliver = () => email(message, {
+		admin: 'admin@example.invalid', ai: { run: options.run }, ai_model: options.aiModel
+	});
 	return { deliver, settings, saved, logs, calls, emailConst, settingConst, isDel, health };
 }
 
@@ -194,6 +196,68 @@ test('the inbox distinguishes disabled, filtered, and unbound analysis', async (
 	assert.equal(attempts, 0);
 });
 
+test('the new model recognizes a synthetic mail and preserves delivery and forwarding', async () => {
+	const code = '640291';
+	const sample = raw.replace(body, 'Your verification code is ' + code + '.');
+	let input;
+	const s = await setup({ raw: sample, run: async (model, params) => {
+		input = { model, params };
+		return { choices: [{ message: { content: JSON.stringify({ code }) } }] };
+	} });
+	Object.assign(s.settings, {
+		tgBotStatus: s.settingConst.tgBotStatus.OPEN, tgChatId: 'mock',
+		forwardStatus: s.settingConst.forwardStatus.OPEN, forwardEmail: 'mock@example.invalid'
+	});
+	await s.deliver();
+	assert.equal(input.model, '@cf/qwen/qwen3.8-27b');
+	assert.equal(input.params.response_format.type, 'json_object');
+	assert.equal(input.params.chat_template_kwargs.enable_thinking, false);
+	assert.match(input.params.messages[1].content, /640291/);
+	assert.equal(s.saved[0].code, code);
+	assert.deepEqual(s.calls, ['insert', 'finalize', 'ignored by plugin', 'notification', 'forward']);
+	assert.doesNotMatch(s.logs.join(), /640291|Private subject|example\.invalid/);
+});
+
+test('legacy and empty defaults migrate, while other configured models stay unchanged', async () => {
+	const s = await setup();
+	const newModel = '@cf/qwen/qwen3.8-27b';
+	assert.equal(s.health.selectedModel({}), newModel);
+	assert.equal(s.health.selectedModel({ ai_model: '@cf/meta/llama-3.1-8b-instruct' }), newModel);
+	assert.equal(s.health.selectedModel({ ai_model: 'custom-model' }), 'custom-model');
+});
+
+test('a custom model retains its original request format', async () => {
+	let actual;
+	const s = await setup({ aiModel: 'custom-model', run: async (model, params) => {
+		actual = { model, params };
+		return { response: '{"code":"123456"}' };
+	} });
+	await s.deliver();
+	assert.equal(actual.model, 'custom-model');
+	assert.equal(actual.params.max_tokens, 32);
+	assert.equal(actual.params.response_format, undefined);
+	assert.equal(s.saved[0].code, '123456');
+});
+
+for (const [name, result, expected] of [
+	['legacy text response', { response: '{"code":"123456"}' }, '123456'],
+	['chat response with an empty legacy field', { response: '', choices: [{ message: { content: '{"code":"654321"}' } }] }, '654321'],
+	['structured object response', { response: { code: 'ABC123' } }, 'ABC123'],
+	['no code', { choices: [{ message: { content: '{"code":""}' } }] }, ''],
+	['code with spaces', { response: '{"code":"12 34"}' }, ''],
+	['code too long', { response: '{"code":"123456789"}' }, ''],
+	['malformed response', { choices: [{ message: { content: 'not json' } }] }, '']
+]) {
+	test('AI handles ' + name + ' without interrupting mail storage', async () => {
+		const s = await setup({ run: async () => result });
+		await s.deliver();
+		assert.equal(s.saved[0].code, expected);
+		assert.equal(s.saved[0].status, s.emailConst.status.RECEIVE);
+		assert.equal(s.saved[0].isDel, s.isDel.NORMAL);
+		assert.doesNotMatch(s.logs.join(), /ABC123|123456789|Private subject|example\.invalid/);
+	});
+}
+
 for (const [name, reason, provider] of [
 	['retired', /status=410 reason=retired/, async () => { throw new Error('5028: private detail'); }],
 	['quota', /status=429 reason=quota/, async () => { throw { internalCode: 3036 }; }],
@@ -221,7 +285,7 @@ test('a confirmed retirement pauses only that model and expires automatically', 
 	const env = { ai: { run: () => {} } };
 	const other = { ...env, ai_model: 'offline-test' };
 	assert.equal(s.health.aiConfiguration({}), 'unbound');
-	assert.equal(s.health.aiConfiguration(env), 'retired');
+	assert.equal(s.health.aiConfiguration(env), 'configured');
 	assert.equal(s.health.aiConfiguration(other), 'configured');
 	assert.equal(s.health.retryPaused(env), false);
 	s.health.recordFailure(env, { status: 410 }, 'provider');
