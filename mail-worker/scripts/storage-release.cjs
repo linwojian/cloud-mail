@@ -52,6 +52,20 @@ function checkCandidate(before, after) {
 	ensure(before.script.handlers.every(h => after.script.handlers.includes(h)), 'Missing handler.');
 }
 
+function versionTimeline(invoke) {
+	const versions = invoke(['versions', 'list', '--json']);
+	ensure(Array.isArray(versions) && versions.length > 0, 'Worker version history unavailable.');
+	ensure(versions.every(v => uuid.test(v.id) && typeof v.metadata?.created_on === 'string' &&
+		Number.isFinite(Date.parse(v.metadata.created_on))), 'Worker version history invalid.');
+	const sorted = [...versions].sort((a, b) => a.metadata.created_on.localeCompare(b.metadata.created_on));
+	ensure(new Set(sorted.map(v => v.id)).size === sorted.length, 'Duplicate worker version IDs.');
+	if (sorted.length > 1) {
+		ensure(sorted.at(-1).metadata.created_on !== sorted.at(-2).metadata.created_on,
+			'Worker version order is ambiguous.');
+	}
+	return sorted;
+}
+
 function release(invoke, options) {
 	const active = () => {
 		const list = invoke(['deployments', 'status', '--json']).versions;
@@ -75,13 +89,41 @@ function release(invoke, options) {
 		'Unexpected storage configuration. Check the source before deploying.');
 	const lastTag = current.annotations?.['workers/tag'] || '';
 	if (!/^cloud-mail-storage-[0-9a-f]{12}$/.test(lastTag)) {
-		ensure(source.script.etag && source.script.etag === read(reviewedBase).resources.script?.etag,
+		const etag = source.script.etag;
+		let trusted = false;
+		try {
+			trusted = !!etag && etag === read(reviewedBase).resources.script?.etag;
+		} catch {
+			// The original reviewed version may have expired. Check deployed
+			// release history instead; failures below still stop the release.
+		}
+		if (!trusted && etag) {
+			const deployments = invoke(['deployments', 'list', '--json']);
+			ensure(Array.isArray(deployments), 'Deployment history unavailable.');
+			for (const deployment of deployments) {
+				const versions = deployment.versions;
+				if (!Array.isArray(versions) || versions.length !== 1 ||
+					versions[0].percentage !== 100 || !uuid.test(versions[0].version_id) ||
+					versions[0].version_id === id) continue;
+				const previous = read(versions[0].version_id);
+				if (/^cloud-mail-storage-[0-9a-f]{12}$/.test(previous.annotations?.['workers/tag'] || '') &&
+					previous.resources.script?.etag === etag) {
+					trusted = true;
+					break;
+				}
+			}
+		}
+		ensure(trusted,
 			'Active code does not match the reviewed base.');
 	}
 	console.log('Verified the current script and storage bindings.');
 	if (!options.publish) return;
 	ensure(options.ci === '1' && options.branch === 'main' && /^[0-9a-f]{40}$/i.test(options.commit),
 		'Only publish through the configured production branch.');
+	// Cloudflare inherits secrets from the most recently uploaded version, not
+	// necessarily from the active one. Never publish from a different source.
+	const beforeUpload = versionTimeline(invoke);
+	ensure(beforeUpload.at(-1).id === id, 'Latest uploaded version is not the active deployment; secret inheritance is unsafe.');
 	const config = 'wrangler-' + randomUUID() + '.toml';
 	const work = mkdtempSync(join(tmpdir(), 'mail-check-'));
 	const output = join(work, 'upload.ndjson');
@@ -97,6 +139,9 @@ function release(invoke, options) {
 		ensure(uploads.length === 1 && uploads[0].worker_name === 'cloud-mail', 'Missing upload confirmation.');
 		const next = uploads[0].version_id;
 		checkCandidate(source, read(next).resources);
+		const afterUpload = versionTimeline(invoke);
+		ensure(afterUpload.length >= 2 && afterUpload.at(-1).id === next && afterUpload.at(-2).id === id,
+			'Worker versions changed during upload; secret inheritance could not be verified.');
 		ensure(active() === id && next !== id, 'Active version changed during checks.');
 		console.log('Storage and application bindings verified before traffic switch.');
 		invoke(['versions', 'deploy', next + '@100%', '--yes', '--config', config]);

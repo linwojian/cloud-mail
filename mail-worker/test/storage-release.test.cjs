@@ -15,9 +15,24 @@ function simulate(change = {}) {
 	function invoke(args, output) {
 		const [area, action, ref] = args;
 		calls.push(area + ' ' + action);
-		if (area === 'deployments') {
+		if (area === 'deployments' && action === 'list') {
+			return [{ versions: change.historySplit
+				? [{ version_id: id(4), percentage: 50 }, { version_id: id(6), percentage: 50 }]
+				: [{ version_id: id(4), percentage: 100 }] }];
+		}
+		if (area === 'deployments' && action === 'status') {
 			const conflict = change.race && temp;
 			return { versions: [{ percentage: change.split ? 30 : 100, version_id: id(promoted ? 2 : conflict ? 3 : 1) }] };
+		}
+		if (area === 'versions' && action === 'list') {
+			const item = (version_id, second) => ({
+				id: version_id, metadata: { created_on: '2026-12-18T00:00:0' + second + '.000Z' }
+			});
+			const versions = [item(id(4), 1), item(id(1), 2)];
+			if (change.newerUpload || (temp && change.uploadRace)) versions.push(item(id(5), 3));
+			if (temp) versions.push(item(id(2), 4));
+			if (temp && change.afterUploadRace) versions.push(item(id(6), 5));
+			return versions;
 		}
 		if (action === 'view') {
 			const candidate = ref === id(2);
@@ -25,13 +40,21 @@ function simulate(change = {}) {
 				{ type: 'd1', name: 'db', id: id(candidate && change.db ? 200 : 100) },
 				{ type: 'kv_namespace', name: 'kv', namespace_id: candidate && change.kv ? 'b'.repeat(32) : kvId },
 				{ type: 'ai', name: 'ai' }, { type: 'assets', name: 'assets' },
+				{ type: 'secret_text', name: 'APPLEAUTO_MAIL_UNLOCK_URL' },
 				{ type: 'plain_text', name: 'test', text: candidate && change.variable ? 'changed' : 'ok' }
 			].filter(b => b.name !== (candidate ? change.omit : change.missing));
 			const script = {
-				etag: ref === id(1) && change.manual ? 'unreviewed' : 'same',
+				etag: ref === id(1) && change.manual ? 'unreviewed' :
+					ref === id(1) && change.dashboard ? 'verified-after-secret-edit' :
+					ref === id(4) && change.dashboard && !change.historyMismatch ? 'verified-after-secret-edit' : 'same',
 				handlers: candidate && change.handler ? ['fetch'] : ['fetch', 'email']
 			};
-			return { id: ref, resources: { bindings, script } };
+			return {
+				id: ref,
+				annotations: ref === id(4) && !change.historyNoTag
+					? { 'workers/tag': 'cloud-mail-storage-0123456789ab' } : {},
+				resources: { bindings, script }
+			};
 		}
 		if (action === 'upload') {
 			temp = args[args.indexOf('--config') + 1];
@@ -67,12 +90,38 @@ test('only switches after storage, settings and traffic verification', () => {
 	const s = simulate();
 	s.run();
 	s.clean();
-	assert.deepEqual(s.calls.slice(-5), ['versions upload', 'versions view', 'deployments status', 'versions deploy', 'deployments status']);
+	assert.ok(s.calls.includes('versions list'));
+	assert.deepEqual(s.calls.slice(-3), ['deployments status', 'versions deploy', 'deployments status']);
 });
+
+test('accepts an untagged secret edit only when code matches a previously deployed tagged release', () => {
+	const s = simulate({ dashboard: true });
+	s.run();
+	s.clean();
+	assert.ok(s.calls.includes('deployments list'));
+	assert.ok(s.calls.includes('versions deploy'));
+});
+
+for (const [label, change] of Object.entries({
+	untrustedOldCode: { dashboard: true, historyMismatch: true },
+	untaggedHistory: { dashboard: true, historyNoTag: true },
+	splitHistory: { dashboard: true, historySplit: true },
+	newerUpload: { newerUpload: true },
+	uploadRace: { uploadRace: true },
+	afterUploadRace: { afterUploadRace: true }
+})) {
+	test('refuses unsafe secret inheritance or untrusted history: ' + label, () => {
+		const s = simulate(change);
+		assert.throws(s.run);
+		assert.ok(!s.calls.includes('versions deploy'));
+		s.clean();
+	});
+}
 
 for (const [label, change] of Object.entries({
 	preview: { options: { branch: 'preview' } }, split: { split: true }, manual: { manual: true },
 	missingDb: { missing: 'db' }, missingKv: { missing: 'kv' }, missingAi: { omit: 'ai' }, missingAssets: { omit: 'assets' },
+	missingSecret: { omit: 'APPLEAUTO_MAIL_UNLOCK_URL' },
 	differentDb: { db: true }, differentKv: { kv: true }, changedSettings: { variable: true },
 	missingMailHandler: { handler: true }, concurrentRelease: { race: true }, uploadFailure: { upload: true }
 })) {
