@@ -129,6 +129,21 @@ function getNormalizedMailText(parsedEmail, raw = '') {
 	return `${subject}\n${text}\n${htmlText}\n${raw || ''}`;
 }
 
+function isDocumentedAppleSender(parsedEmail, message) {
+	const from = parsedEmail?.from?.address || message?.from || '';
+	return String(from).trim().toLowerCase() === 'noreply@apple.com';
+}
+
+function hasSixDigitCode(parsedEmail) {
+	const visibleText = `${parsedEmail?.subject || ''}\n${parsedEmail?.text || ''}\n${stripHtml(parsedEmail?.html || '')}`;
+	return /(?:^|[^0-9])[0-9]{6}(?![0-9])/.test(visibleText);
+}
+
+function hasDocumentedUnlockLink(parsedEmail) {
+	const text = `${parsedEmail?.text || ''}\n${parsedEmail?.html || ''}`;
+	return /https:\/\/iforgot\.apple\.com\/(?:withdraw|verify\/email)(?:[/?#\s"'<>]|$)/i.test(text);
+}
+
 function isAppleMail(parsedEmail, message) {
 	const from = parsedEmail?.from?.address || message?.from || '';
 	const domain = getDomain(from);
@@ -154,10 +169,15 @@ function isAppleMail(parsedEmail, message) {
 		/(雙重認證|双重认证|雙重驗證|双重验证|two-factor authentication|two factor authentication|two-step verification).{0,160}(啟用|启用|已於|已于|已在|enabled|turned on)/i.test(fullText) ||
 		/(啟用|启用|已於|已于|已在|enabled|turned on).{0,160}(雙重認證|双重认证|雙重驗證|双重验证|two-factor authentication|two factor authentication|two-step verification)/i.test(fullText);
 
-	return hasRestoreLinkText || twoFactorEnabled;
+	// AppleAutoPro also accepts verification codes and unlock links. Keep the
+	// existing recovery-notice filter, but only extend it for its exact sender.
+	const documentedMessage = isDocumentedAppleSender(parsedEmail, message) &&
+		(hasSixDigitCode(parsedEmail) || hasDocumentedUnlockLink(parsedEmail));
+
+	return hasRestoreLinkText || twoFactorEnabled || documentedMessage;
 }
 
-async function shouldSkipDuplicate({ env, parsedEmail, raw }) {
+async function shouldSkipDuplicate({ env, message, parsedEmail, raw }) {
 	if (!env.kv || typeof env.kv.get !== 'function' || typeof env.kv.put !== 'function') {
 		console.warn('[AppleAutoPro] dedupe=unavailable');
 		return false;
@@ -170,10 +190,14 @@ async function shouldSkipDuplicate({ env, parsedEmail, raw }) {
 
 	const restoreLink = extractAppleRestoreLink(fullText);
 
-	// 优先用 Apple 恢复链接去重。
-	// 如果没提取到链接，就用主题 + 正文摘要去重。
-	// 注意：不要加入收件人 rcpt_to，否则 Apple ID 邮箱和救援邮箱各收到一封时就无法去重。
-	const dedupeSource = restoreLink || `${subject}\n${text}\n${htmlText}`.slice(0, 5000);
+	// Recovery notices retain their existing link-based, cross-recipient dedupe.
+	// Verification codes use a separate per-recipient key below.
+	const codeMail = isDocumentedAppleSender(parsedEmail, message) && hasSixDigitCode(parsedEmail);
+	const body = `${subject}\n${text}\n${htmlText}`;
+	// Do not dedupe codes by a generic Apple footer URL or across accounts.
+	const dedupeSource = codeMail
+		? `apple-code\n${String(message?.to || '').toLowerCase()}\n${parsedEmail?.messageId || `${body.slice(0, 5000)}\n${body.slice(-2000)}`}`
+		: restoreLink || body.slice(0, 5000);
 	const hash = await sha256Hex(dedupeSource);
 	const key = `appleauto:dedupe:${hash}`;
 
@@ -263,7 +287,7 @@ function buildPostalHashPayload({ message, parsedEmail, raw }) {
 
 		// Postal Hash 正文字段
 		html_body: parsedEmail?.html || '',
-		plain_body: parsedEmail?.text || '',
+		plain_body: parsedEmail?.text?.trim() ? parsedEmail.text : (parsedEmail?.html || ''),
 
 		// Postal Hash 附件字段
 		attachment_quantity: Array.isArray(parsedEmail?.attachments) ? parsedEmail.attachments.length : 0,
@@ -353,6 +377,7 @@ async function relay({ env, message, parsedEmail, raw }) {
 		// 解决 Apple ID 邮箱和救援邮箱同属一个域名时，同一事件收到两封通知导致重复推送
 		const duplicate = await shouldSkipDuplicate({
 			env,
+			message,
 			parsedEmail,
 			raw
 		});
