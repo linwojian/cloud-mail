@@ -32,7 +32,7 @@ async function setup(options = {}) {
 		}, { context }));
 	}
 	async function load(name) {
-		const source = readFileSync(join(__dirname, name + '.js'), 'utf8');
+		const source = readFileSync(join(__dirname, name.endsWith('.mjs') ? name : name + '.js'), 'utf8');
 		const mod = new vm.SourceTextModule(source, { context, identifier: name });
 		modules.set(name.replace('../src/', '../'), mod);
 		await mod.link(id => {
@@ -43,6 +43,7 @@ async function setup(options = {}) {
 		return mod.namespace;
 	}
 	mock('../service/verify-record-service');
+	await load('../src/service/security-notice.mjs');
 	const { emailConst, settingConst, isDel } = await load('../src/const/entity-const');
 	mock('../utils/email-utils', {
 		formatText: text => text, htmlToText: text => text, getName: () => 'test',
@@ -66,6 +67,7 @@ async function setup(options = {}) {
 		selectByUserId: async () => ({}), hasAvailDomainPerm: () => !options.denyDomain, isBanEmail: () => false
 	});
 	mock('../service/email-service', {
+		async sendByCloudflareEmail(_, params) { calls.push('safe-notice'); if (options.onNotice) options.onNotice(params); return { data: { id: 'notice-test' } }; },
 		async receive(_, params) {
 			calls.push('insert');
 			assert.equal(params.status, emailConst.status.SAVING);
@@ -97,7 +99,7 @@ async function setup(options = {}) {
 		forward: async () => calls.push('forward')
 	};
 	const deliver = () => email(message, {
-		admin: 'admin@example.invalid', ai: { run: options.run }, ai_model: options.aiModel
+		admin: 'admin@example.invalid', ai: { run: options.run }, ai_model: options.aiModel, ...options.env
 	});
 	return { deliver, settings, saved, logs, calls, emailConst, settingConst, isDel, health };
 }
@@ -295,4 +297,16 @@ test('a confirmed retirement pauses only that model and expires automatically', 
 	assert.match(s.logs.join(), /ai=unavailable reason=retired.*delivery=stored/);
 	now += 300000;
 	assert.equal(s.health.retryPaused(env), false);
+});
+
+test('security notice runs only after storage and contains fixed content', async () => {
+ const s = await setup({unassigned:true, raw: raw.replace('sender@example.invalid','noreply@apple.com').replace('Private subject','Verify your email 123456'),
+ env:{ SECURITY_NOTICE_TO:'owner@example.com', SECURITY_NOTICE_FROM:'notice@example.invalid', SECURITY_NOTICE_DOMAIN:'example.invalid', email:{} },
+ onNotice: params => {
+  assert.equal(params.subject,'[Cloud Mail] Apple security notice');
+  assert.doesNotMatch(JSON.stringify(params),/123456|inbox@example.invalid|Verify your email/);
+ }});
+ await s.deliver();
+ assert.ok(s.calls.indexOf('safe-notice') > s.calls.indexOf('finalize'));
+ assert.match(s.logs.join(),/SecurityNotice.*sent/);
 });

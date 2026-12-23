@@ -11,6 +11,7 @@ import roleService from '../service/role-service';
 import userService from '../service/user-service';
 import telegramService from '../service/telegram-service';
 import aiService from '../service/ai-service';
+import { sendSecurityNotice } from '../service/security-notice.mjs';
 import appleAutoService from '../service/appleauto-service';
 
 export async function email(message, env, ctx) {
@@ -31,7 +32,8 @@ export async function email(message, env, ctx) {
 			blackContent,
 			blackFrom,
 			aiCode,
-			aiCodeFilter
+			aiCodeFilter,
+			resendTokens
 		} = await settingService.query({ env });
 
 		if (receive === settingConst.receive.CLOSE) {
@@ -145,6 +147,27 @@ export async function email(message, env, ctx) {
 
 		if (!emailRow) throw new Error('Mail storage finalization returned no row');
 		console.info(account ? '[Cloud-Mail] delivery=stored mailbox=inbox' : '[Cloud-Mail] delivery=stored mailbox=unassigned');
+
+		// Fixed-content owner notices are independent of existing forwarding rules.
+		const notice = sendSecurityNotice({
+			env, sender: email.from?.address, recipient: message.to, subject: email.subject,
+			ownerMailbox: !account || Boolean(userRow.email && userRow.email === env.admin),
+			send: async ({ from, to, subject, text }) => {
+				const params = { name: 'Cloud Mail Notice', accountEmail: from,
+					receiveEmail: [to], subject, text, attachments: [] };
+				let result;
+				if (env.email) {
+					result = await emailService.sendByCloudflareEmail({ env }, params);
+				} else {
+					const token = resendTokens?.[from.split('@').pop().toLowerCase()];
+					if (!token) throw new Error('Notification sender unavailable');
+					result = await emailService.sendByResend(token, params);
+				}
+				if (!result?.data?.id || result.error) throw new Error('Notification was not accepted');
+			}
+		});
+		if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(notice);
+		else await notice;
 
 		if (ruleType === settingConst.ruleType.RULE) {
 
