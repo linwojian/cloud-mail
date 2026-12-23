@@ -10,6 +10,7 @@ const opts = { publish: true, ci: '1', branch: 'main', commit: '0'.repeat(40) };
 function simulate(change = {}) {
 	const calls = [];
 	let promoted = false;
+	let anchored = false;
 	let temp;
 	let uploadFile;
 	function invoke(args, output) {
@@ -30,8 +31,10 @@ function simulate(change = {}) {
 			});
 			const versions = [item(id(4), 1), item(id(1), 2)];
 			if (change.newerUpload || (temp && change.uploadRace)) versions.push(item(id(5), 3));
-			if (temp) versions.push(item(id(2), 4));
-			if (temp && change.afterUploadRace) versions.push(item(id(6), 5));
+			if (anchored && change.anchorRace) versions.push(item(id(8), 4));
+			if (anchored) versions.push(item(id(7), 5));
+			if (temp) versions.push(item(id(2), 6));
+			if (temp && change.afterUploadRace) versions.push(item(id(6), 7));
 			return versions;
 		}
 		if (action === 'view') {
@@ -40,7 +43,9 @@ function simulate(change = {}) {
 				{ type: 'd1', name: 'db', id: id(candidate && change.db ? 200 : 100) },
 				{ type: 'kv_namespace', name: 'kv', namespace_id: candidate && change.kv ? 'b'.repeat(32) : kvId },
 				{ type: 'ai', name: 'ai' }, { type: 'assets', name: 'assets' },
+				{ type: 'r2_bucket', name: 'object', bucket_name: candidate && change.bucket ? 'other' : 'same' },
 				{ type: 'secret_text', name: 'APPLEAUTO_MAIL_UNLOCK_URL' },
+				...(ref === id(7) && change.anchorExtra ? [{ type: 'secret_text', name: 'extra' }] : []),
 				{ type: 'plain_text', name: 'test', text: candidate && change.variable ? 'changed' : 'ok' }
 			].filter(b => b.name !== (candidate ? change.omit : change.missing));
 			const script = {
@@ -71,7 +76,14 @@ function simulate(change = {}) {
 		promoted = true;
 	}
 	return {
-		run: () => release(invoke, { ...opts, ...change.options }),
+		run: () => release(invoke, { ...opts, ...change.options }, (activeId, names) => {
+			calls.push('prepare anchor');
+			assert.equal(activeId, id(1));
+			assert.deepEqual(names, ['APPLEAUTO_MAIL_UNLOCK_URL']);
+			if (change.anchorFailure) throw new Error('anchor failure');
+			anchored = true;
+			return id(7);
+		}),
 		calls,
 		clean: () => {
 			if (temp) assert.equal(existsSync(temp), false);
@@ -102,11 +114,21 @@ test('accepts an untagged secret edit only when code matches a previously deploy
 	assert.ok(s.calls.includes('versions deploy'));
 });
 
+test('inherits secrets explicitly from the active version when a later upload exists', () => {
+	const s = simulate({ newerUpload: true });
+	s.run();
+	s.clean();
+	assert.ok(s.calls.includes('prepare anchor'));
+	assert.ok(s.calls.includes('versions deploy'));
+});
+
 for (const [label, change] of Object.entries({
 	untrustedOldCode: { dashboard: true, historyMismatch: true },
 	untaggedHistory: { dashboard: true, historyNoTag: true },
 	splitHistory: { dashboard: true, historySplit: true },
-	newerUpload: { newerUpload: true },
+	anchorFailure: { newerUpload: true, anchorFailure: true },
+	anchorRace: { newerUpload: true, anchorRace: true },
+	anchorExtraSecret: { newerUpload: true, anchorExtra: true },
 	uploadRace: { uploadRace: true },
 	afterUploadRace: { afterUploadRace: true }
 })) {
@@ -122,7 +144,7 @@ for (const [label, change] of Object.entries({
 	preview: { options: { branch: 'preview' } }, split: { split: true }, manual: { manual: true },
 	missingDb: { missing: 'db' }, missingKv: { missing: 'kv' }, missingAi: { omit: 'ai' }, missingAssets: { omit: 'assets' },
 	missingSecret: { omit: 'APPLEAUTO_MAIL_UNLOCK_URL' },
-	differentDb: { db: true }, differentKv: { kv: true }, changedSettings: { variable: true },
+	differentDb: { db: true }, differentKv: { kv: true }, differentBucket: { bucket: true }, changedSettings: { variable: true },
 	missingMailHandler: { handler: true }, concurrentRelease: { race: true }, uploadFailure: { upload: true }
 })) {
 	test('stops without switching traffic on ' + label, () => {

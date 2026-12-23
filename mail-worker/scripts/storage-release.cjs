@@ -2,6 +2,7 @@
 // never the newest uploaded version, which might be an unbound branch build.
 const { spawnSync } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { readFileSync, writeFileSync, rmSync, mkdtempSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join, resolve } = require('node:path');
@@ -43,6 +44,13 @@ function checkCandidate(before, after) {
 	ensure(a.db === b.db && a.kv === b.kv, 'Storage destination changed.');
 	const schema = resources => resources.bindings.map(item => item.type + ':' + item.name).sort().join('\n');
 	ensure(schema(before) === schema(after), 'Binding names or types have changed.');
+	// Compare destinations and non-secret settings for every binding, not only
+	// the two mailbox stores. Secret contents are never returned by the API.
+	for (const binding of before.bindings) {
+		if (binding.type === 'secret_text' || binding.type === 'secret_key') continue;
+		const other = after.bindings.find(b => b.name === binding.name && b.type === binding.type);
+		ensure(isDeepStrictEqual(binding, other), 'Non-secret binding settings changed.');
+	}
 	const oldVars = before.bindings.filter(b => b.type === 'plain_text' || b.type === 'json');
 	for (const v of oldVars) {
 		const value = after.bindings.find(b => b.name === v.name && b.type === v.type);
@@ -66,7 +74,19 @@ function versionTimeline(invoke) {
 	return sorted;
 }
 
-function release(invoke, options) {
+function createSecretAnchor(id, names) {
+	const subprocess = spawnSync(process.execPath, [resolve('scripts/cf-secret-anchor.cjs')], {
+		input: JSON.stringify({ id, names }), encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
+		timeout: 60000, maxBuffer: 64 * 1024, env: process.env
+	});
+	// The helper intentionally never prints the API response or token.
+	ensure(subprocess.status === 0, 'Could not prepare secrets from the active version.');
+	const result = JSON.parse(subprocess.stdout);
+	ensure(uuid.test(result.id), 'Secret-source version invalid.');
+	return result.id;
+}
+
+function release(invoke, options, prepareAnchor = createSecretAnchor) {
 	const active = () => {
 		const list = invoke(['deployments', 'status', '--json']).versions;
 		ensure(list?.length === 1 && list[0].percentage === 100 && uuid.test(list[0].version_id), 'Expected one active deployment.');
@@ -120,10 +140,30 @@ function release(invoke, options) {
 	if (!options.publish) return;
 	ensure(options.ci === '1' && options.branch === 'main' && /^[0-9a-f]{40}$/i.test(options.commit),
 		'Only publish through the configured production branch.');
-	// Cloudflare inherits secrets from the most recently uploaded version, not
-	// necessarily from the active one. Never publish from a different source.
+	// Legacy version upload inherits from the latest uploaded version. If that
+	// is not the active one, create a 0%-traffic anchor with each active secret
+	// explicitly inherited from the active version, without reading its value.
 	const beforeUpload = versionTimeline(invoke);
-	ensure(beforeUpload.at(-1).id === id, 'Latest uploaded version is not the active deployment; secret inheritance is unsafe.');
+	const latest = beforeUpload.at(-1).id;
+	let secretSource = id;
+	if (latest !== id) {
+		const secretTypes = new Set(['secret_text', 'secret_key']);
+		const secretNames = source.bindings.filter(b => secretTypes.has(b.type)).map(b => b.name);
+		ensure(secretNames.length > 0 && new Set(secretNames).size === secretNames.length &&
+			secretNames.every(n => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(n)), 'Active secrets could not be identified.');
+		ensure(active() === id && versionTimeline(invoke).at(-1).id === latest,
+			'Worker versions changed before preparing the secret source.');
+		secretSource = prepareAnchor(id, secretNames);
+		const afterAnchor = versionTimeline(invoke);
+		ensure(afterAnchor.length >= 2 && afterAnchor.at(-1).id === secretSource &&
+			afterAnchor.at(-2).id === latest && active() === id,
+			'Worker versions changed while preparing the secret source.');
+		const secretSchema = resources => resources.bindings.filter(b => secretTypes.has(b.type))
+			.map(b => b.type + ':' + b.name).sort().join('\n');
+		ensure(secretSchema(read(secretSource).resources) === secretSchema(source),
+			'Secret bindings differ from the active version.');
+		console.log('Prepared an unpublished secret source from the active version.');
+	}
 	const config = 'wrangler-' + randomUUID() + '.toml';
 	const work = mkdtempSync(join(tmpdir(), 'mail-check-'));
 	const output = join(work, 'upload.ndjson');
@@ -140,7 +180,7 @@ function release(invoke, options) {
 		const next = uploads[0].version_id;
 		checkCandidate(source, read(next).resources);
 		const afterUpload = versionTimeline(invoke);
-		ensure(afterUpload.length >= 2 && afterUpload.at(-1).id === next && afterUpload.at(-2).id === id,
+		ensure(afterUpload.length >= 2 && afterUpload.at(-1).id === next && afterUpload.at(-2).id === secretSource,
 			'Worker versions changed during upload; secret inheritance could not be verified.');
 		ensure(active() === id && next !== id, 'Active version changed during checks.');
 		console.log('Storage and application bindings verified before traffic switch.');
